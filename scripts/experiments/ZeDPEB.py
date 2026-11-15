@@ -34,8 +34,9 @@ class ClfMode(Enum):
     BATCH_FAST = "FastBatch"
     BATCH_FULL = "FullBatch"
     SINGLE = "Single"
+    TAXONOMY = "Taxonomy"
 
-JSON_DATA = Path(__file__).parent.parent / ".data" / "DISARM.json"
+JSON_DATA = Path(__file__).parent.parent.parent / ".data" / "DISARM.json"
 
 # with help from https://github.com/joaoaleite/euvsdisinfo/blob/main/scripts/collect/collect.py
 
@@ -114,6 +115,53 @@ def retrieve_incident_data(disarm_data :DISARMDataMaster, incident_id, api_token
         print(f"Done. Fetched article of length {len(article_content)}")
         print_log(f"{'-'*50}\nRetrieved article from {urls[0]}\n")
         data = dict(incident_id=incident_id, article_content=article_content, article_tactics=article_tactics, article_techniques=article_techniques)
+        with open(".data/incidents.json", "a") as f:
+            f.write(json.dumps(data) + "\n")
+    else:
+        print_log(f"\nError when attempting to fetch incident url content. Code: {diffbot_response.status_code}\n")
+        return None
+    
+    return article_content, article_tactics, article_techniques
+
+def retrieve_IEEE_incident_data(file_path, api_token):
+    #fetch incident data
+    with open(file_path, "r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    article_techniques = [technique["disarm_id"] for technique in data["techniques"]]
+    #break if no techniques
+    if len(article_techniques) <= 0: return None
+    article_tactics = get_related_tactics(article_techniques)
+    #fetch the incident url content
+    url = data["report_url"]
+    article_content = None
+    print("Fetching Article Content")
+
+    # Lines 96-107 done with help from https://github.com/joaoaleite/euvsdisinfo/blob/main/scripts/collect/collect.py
+    params = urlencode({"token": api_token, "url": url, "timeout": 1000 * 60})
+    diffbot_url = f"https://api.diffbot.com/v3/article?{params}"
+
+    # Make the GET request to the Diffbot Article API
+    diffbot_response = requests.get(diffbot_url, headers={"User-Agent": "Mozilla/5.0"})
+    if diffbot_response.status_code == 200:
+        diffbot_data = json.loads(diffbot_response.content)
+        # check diffbot has returned content, if not, fallback to standard http requests
+        if "objects" in diffbot_data:
+            article_content = diffbot_data["objects"][0].get("title")
+            article_content += diffbot_data["objects"][0]["text"]
+        else:
+            response = requests.get(url=url, headers={"User-Agent": "Mozilla/5.0"})
+            if response.status_code == 200:
+                soup = BeautifulSoup(response.text, "html.parser")
+                paragraphs = soup.find_all("p")
+                article_content = "\n".join(p.get_text() for p in paragraphs)
+            else:
+                return None
+        print(f"Done. Fetched article of length {len(article_content)}")
+        print_log(f"{'-'*50}\nRetrieved article from {url}\n")
+
+        # save to cache
+        data = dict(incident_name=file_path.name, article_content=article_content, article_tactics=article_tactics, article_techniques=article_techniques)
         with open(".data/incidents.json", "a") as f:
             f.write(json.dumps(data) + "\n")
     else:
@@ -351,7 +399,7 @@ def reduced_single_clf(article_techniques, disarm_llm: DISARM_LLM):
     return identified_techniques
 
 # TODO: implement more statistics
-def test_clf(model, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, checkpoint=0, skip_to_id=0, enbl_precision=True, enbl_rationale=False):
+# def test_clf(model, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, checkpoint=0, skip_to_id=0, enbl_precision=True, enbl_rationale=False):
     i_cache = load_cache()
     is_fast_batch = mode == ClfMode.BATCH_FAST 
 
@@ -448,6 +496,8 @@ def test_clf(model, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, checkpoint
                 else:
                     # only check relevant techniques, no need to do full clf if precision is dissabled
                     identified_techniques = reduced_single_clf(article_techniques, disarm_llm)
+            elif mode == ClfMode.TAXONOMY:
+                _, identified_techniques = disarm_llm.taxonomy() # TODO - add mode for precision dissabled
                     
             print(f"Techniques identified by model: {identified_techniques}")
             for required_technique in article_techniques:
@@ -545,6 +595,203 @@ Time Taken: {round((time.time() - start_time)/60, 2)} minuites
 {'='*50}"""
     print_log(final_log)
 
+def test_clf_IEEE(model, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, checkpoint=0, skip_to_id=0, enbl_precision=True, enbl_rationale=False):
+    i_cache = load_cache(Path(__file__).parent.parent.parent / ".data" / "IEEE_incidents.json")
+    is_fast_batch = mode == ClfMode.BATCH_FAST 
+
+    incident_folder = Path(__file__).parent.parent.parent / ".data" / "IEEE_incidents"
+    incident_files = list(incident_folder.glob("*.json"))
+
+    start_time = time.time()
+    new_log_file(mode, model, enbl_precision, enbl_rationale, num_tests)
+
+    # variables to keep track of overall performance
+    tot_n_rat_tests = 0
+    ta_total = t_total = ta_mtchs_total = t_mtchs_total = t_abs_mtchs_total = t_prt_mtchs_total = 0
+    ta_false_total = t_false_total = t_abs_false_total = 0
+    #rationales
+    r_comp_total = r_suff_total = 0
+    r_rec = [] 
+    r_prec = [] 
+    r_f1 = []
+
+    failures = []
+    
+    # incident loop
+    for i, file_path in enumerate(incident_files):
+        try:
+            if i+1 < skip_to_id:
+                continue
+            # break loop if number of tests reached
+            if num_tests == 0:
+                break
+            tactic_positives = 0
+            technique_abs_positives = 0
+            technique_abs_positives_list = []
+            technique_partial_positives = 0
+
+            # get the incident data if not in cache
+            if file_path.name in [c["incident_name"] for c in i_cache]:
+                print_log(f"\nRetrieved incident {file_path.name} from cache\n")
+                row = next(c for c in i_cache if c["incident_name"] == file_path.name)
+                article_content = row["article_content"]
+                article_tactics = row["article_tactics"]
+                article_techniques = row["article_techniques"]
+                result = (article_content, article_tactics, article_techniques)
+                
+            else:
+                result = retrieve_IEEE_incident_data(file_path, api_token)
+
+            # skip if no url/data is available
+            if result is None:
+                print_log(f"Skipping incident {file_path.name} - missing data\n")
+                continue
+            article_content, article_tactics, article_techniques = result
+            if len(article_content) < 100:
+                print_log(f"Skipping incident {file_path.name} - insignificant amount of article content retrieved: ({len(article_content)})\n")
+                continue
+            if len(article_content) > 200000:
+                print_log(f"Skipping incident {file_path.name} - excessive amount of article content retrieved: ({len(article_content)})\n")
+                continue
+            if checkpoint > 0:
+                print_log(f"Skipping incident {file_path.name} by user request\n")
+                checkpoint -= 1
+                continue
+
+            ta_total += len(article_tactics)
+            t_total += len(article_techniques)
+            
+            disarm_llm = DISARM_LLM(
+                article_content=article_content, 
+                model_name=model, 
+                local_model=True,
+                mode=2,
+                check_sub_techniques=True,
+                debug_log=False,
+                web_search=False
+            )
+            print_log(f"\nCurrent time taken: {round((time.time() - start_time)/60, 2)} minuites")
+            print_log(f"\nTesting for incident: {file_path.name} \n{f"Required Tactics: {article_tactics}\n" if is_fast_batch else ""}Required Techniques: {article_techniques}")
+            print_log(f"\nArticle Character Length: {len(article_content)}\n")
+
+            identified_techniques = []
+            identified_tactics = []
+
+            if mode == ClfMode.BATCH_FAST or mode == ClfMode.BATCH_FULL:
+                if enbl_precision or mode == ClfMode.BATCH_FAST:
+                    identified_tactics, identified_techniques = disarm_llm.batch_clf(mode == ClfMode.BATCH_FAST)
+                    for required_tactic in article_tactics:
+                        if required_tactic in identified_tactics:
+                            tactic_positives+=1
+                else: # if precision is dissabled and doing full batch, then unnessasary batches can be ignored 
+                    identified_techniques = reduced_full_batch_clf(article_tactics, disarm_llm)
+            elif mode == ClfMode.SELECT_ALL:
+                identified_techniques = disarm_llm.select_all_clf()
+            elif mode == ClfMode.SINGLE:
+                if enbl_precision:
+                    identified_techniques = disarm_llm.single_clf()
+                else:
+                    # only check relevant techniques, no need to do full clf if precision is dissabled
+                    identified_techniques = reduced_single_clf(article_techniques, disarm_llm)
+            elif mode == ClfMode.TAXONOMY:
+                _, identified_techniques = disarm_llm.taxonomy() # TODO - add mode for precision dissabled
+                    
+            print(f"Techniques identified by model: {identified_techniques}")
+            for required_technique in article_techniques:
+                if required_technique in identified_techniques:
+                    technique_abs_positives+=1
+                    technique_abs_positives_list.append(required_technique)
+                elif partial_match(required_technique, identified_techniques):
+                    technique_partial_positives+=1
+            # record results
+            technique_positives = technique_abs_positives + technique_partial_positives
+            ta_false = len(identified_tactics) - tactic_positives
+            t_false = len(identified_techniques) - (technique_positives)
+            t_abs_false = len(identified_techniques) - (technique_abs_positives)
+            # update totals
+            ta_mtchs_total += tactic_positives
+            t_mtchs_total += technique_positives
+            t_abs_mtchs_total += technique_abs_positives
+            t_prt_mtchs_total += technique_partial_positives
+
+            ta_false_total += ta_false
+            t_false_total += t_false
+            t_abs_false_total += t_abs_false
+
+            results_log = f"""Results:
+    {f"Identified tactics({len(identified_tactics)}): {identified_tactics}" if is_fast_batch else ""}
+    Identified techniques({(len(identified_techniques))}): {identified_techniques}
+
+    Recall:
+    {f"Correct Tactics: {tactic_positives}/{len(article_tactics)}" if is_fast_batch else ""}
+    Correct Techniques: {technique_positives}/{len(article_techniques)}
+        Absolute technique matches: {technique_abs_positives}
+        Partial technique matches: {technique_partial_positives}
+    """
+            if enbl_precision:
+                results_log += f"""Precision:
+    {f"Tactics: {calc_precision(tactic_positives, ta_false)}" if is_fast_batch else ""}
+    Techniques: {calc_precision(technique_positives, t_false)}
+        Absolute Techniques: {calc_precision(technique_abs_positives, t_abs_false)}
+    """
+            print_log(results_log)
+            
+            if enbl_rationale and technique_abs_positives > 0:
+                # test and log model rationale
+                c, s, r, p, f, n_r_t = test_rationale(technique_abs_positives_list, identified_techniques, incident_id, disarm_llm, mode) 
+                tot_n_rat_tests += n_r_t
+                r_comp_total += c
+                r_suff_total += s
+                r_rec.append(r)
+                r_prec.append(p)
+                r_f1.append(f)
+            elif technique_abs_positives <= 0:
+                print_log(f"\nUnable to test for rationales - no absolute technique matches\n")
+
+        except Exception as n_w:
+            print(n_w)
+            print_log(f"\nFailed at incident {file_path.name}: {type(n_w)}, {n_w}\n")
+            failures.append((file_path.name, n_w))
+        print_log('-'*50)
+        num_tests-=1
+            
+    final_log = f"""
+{'='*50}
+Final Results:
+{'-'*50}
+Recall:
+{f"Correct Tactics: {ta_mtchs_total}/{ta_total} \t ({(ta_mtchs_total/ta_total)*100}%)" if is_fast_batch else ""}
+Correct Techniques: {t_mtchs_total}/{t_total} \t ({((t_mtchs_total)/t_total)*100}%)
+    Absolute technique matches: {t_abs_mtchs_total} \t ({(t_abs_mtchs_total/t_total)*100}%)
+    Partial technique matches: {t_prt_mtchs_total} \t ({(t_prt_mtchs_total/t_total)*100}%)
+"""
+    if enbl_precision:
+        final_log += f"""{'-'*50}
+Precision:
+{f"Tactics: {calc_precision(ta_mtchs_total, ta_false_total)}" if is_fast_batch else ""}
+Techniques: {calc_precision(t_mtchs_total, t_false_total)}
+    Absolute Techniques: {calc_precision(t_abs_mtchs_total, t_abs_false_total)}
+"""
+    if enbl_rationale:
+        final_log += f"""{'-'*50}
+Rationale test results:
+    Faithfullness:
+        Comprehensiveness: {(r_comp_total/tot_n_rat_tests)*100}%
+        Sufficiency:       {(r_suff_total/tot_n_rat_tests)*100}%
+    Plausability (Rouge Scores):
+        Recall:    {np.average(r_rec)}
+        Precision: {np.average(r_prec)} 
+        F1:        {np.average(r_f1)}
+{'-'*50}"""
+    if len(failures) > 0:
+        final_log += f"\n{len(failures)} Failures:\n"
+        for warn_id, n_w in failures:
+            final_log += f"Failure at {warn_id}: {type(n_w)}, {n_w}\n"
+    final_log += f"""
+Time Taken: {round((time.time() - start_time)/60, 2)} minuites
+{'='*50}"""
+    print_log(final_log)
+
 def print_log(str):
     print(str)
     log_to_file(str)
@@ -588,11 +835,11 @@ def main():
         
 if __name__ == "__main__":
     # main()
-    test_clf(
+    test_clf_IEEE(
         model="google/gemma-4-26B-A4B-it",
         api_token=os.environ.get("DIFFBOT_TOKEN"),
-        mode= ClfMode.BATCH_FULL,
-        num_tests=1,
+        mode= ClfMode.TAXONOMY,
+        num_tests=-1,
         enbl_precision=True,
         enbl_rationale=False
     )
