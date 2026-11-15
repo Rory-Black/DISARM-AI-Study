@@ -313,7 +313,7 @@ def run_labelling(
         llm = DISARM_LLM(
             article_content=row.text,
             model_name=model_name,
-            local_model=local_model,
+            local_web_search=local_model,
             mode=mode,
             check_sub_techniques=check_sub_techniques,
             debug_log=False,

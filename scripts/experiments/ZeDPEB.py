@@ -467,7 +467,7 @@ def reduced_single_clf(article_techniques, disarm_llm: DISARM_LLM):
             disarm_llm = DISARM_LLM(
                 article_content=article_content, 
                 model_name=model, 
-                local_model=True,
+                local_web_search=True,
                 mode=2,
                 check_sub_techniques=True,
                 debug_log=False,
@@ -664,7 +664,7 @@ def test_clf_IEEE(model, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, check
             disarm_llm = DISARM_LLM(
                 article_content=article_content, 
                 model_name=model, 
-                local_model=True,
+                local_web_search=True,
                 mode=2,
                 check_sub_techniques=True,
                 debug_log=False,

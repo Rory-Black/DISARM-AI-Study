@@ -97,6 +97,11 @@ class Mode(Enum):
     INVESTIGATE = 1 # prompt the model to catch first-hand techniques deployed by the authors of the article content
     RECOGNISE = 2 # prompt the model to catch meta-techniques reported in the article content 
 
+class InferenceEngine(Enum):
+    VLLM = "vLLM"
+    OPEN_AI = "Open AI"
+    TYPESAFE = "TypeSafe"
+
 TIMEOUT=600
 OPENWEBUI_URL = "https://ai.datagaucho.com"
 VLLM_URL = "http://localhost:8000"
@@ -486,7 +491,8 @@ class DISARM_LLM:
     def __init__(self,
                  article_content="",
                  model_name="",
-                 local_model=True,
+                 inference_engine=InferenceEngine.VLLM,
+                 local_web_search=True,
                  mode=Mode.INVESTIGATE,
                  check_sub_techniques=True,
                  debug_log=False,
@@ -496,6 +502,7 @@ class DISARM_LLM:
                  evidence_batch_size=30,
                  force_local_sub_techniques=False,
                  local_sub_technique_model=None,
+                 local_sub_technique_model_inference_engine=None,
                  on_event=None,
                  should_stop=None
                  ):
@@ -507,8 +514,9 @@ class DISARM_LLM:
         self.available_classes = None
         self._task = None
         self.article_content = article_content
-        self.MODEL_NAME = model_name
-        self.local_model = local_model
+        self.model_name = model_name
+        self.inference_engine = inference_engine
+        self.local_web_search = local_web_search
         self.clf_mode = mode
         self.chq_sb_tchnqs = check_sub_techniques
         self.debug_log = debug_log
@@ -521,6 +529,7 @@ class DISARM_LLM:
         # uses the hosted model. No-op when the main model is already local.
         self.force_local_sub_techniques = force_local_sub_techniques
         self.local_sub_technique_model = local_sub_technique_model
+        self.local_sub_technique_model_inference_engine = local_sub_technique_model_inference_engine
 
         # per-article evidence caches - see evidence_cache()
         self._evidence_cache = {}
@@ -530,7 +539,7 @@ class DISARM_LLM:
         # evidence gathering needs web access: local models search via Diffbot,
         # hosted models via the provider's own web_search tool
         self.web_search = web_search
-        if web_search and local_model and not diffbot_token:
+        if web_search and local_web_search and not diffbot_token:
             Log.warn("DIFFBOT_TOKEN is not set - disabling web search evidence gathering")
             self.web_search = False
 
@@ -560,7 +569,7 @@ class DISARM_LLM:
 
     def vllm_response(self, messages, response_format, seed=44):
         response = local_client.chat.completions.create(
-            model=self.MODEL_NAME,
+            model=self.model_name,
             messages=messages,
             seed=seed,
             response_format=response_format,
@@ -570,7 +579,7 @@ class DISARM_LLM:
 
     def chatGPT_response(self, input, system_prompt, tools, response_format):
         response = gpt_client.responses.create(
-                model = self.MODEL_NAME,
+                model = self.model_name,
                 input=input,
                 instructions=system_prompt,
                 tools=tools, 
@@ -586,7 +595,7 @@ class DISARM_LLM:
         self._emit(
             "llm_call_started",
             task=task_label,
-            model=self.MODEL_NAME,
+            model=self.model_name,
             candidates=len(self.available_classes) if self.available_classes else 0,
             prompt_chars=len(prompt or ""),
         )
@@ -595,19 +604,19 @@ class DISARM_LLM:
             Log.system_prompt(system_prompt)
             Log.prompt(prompt)
 
-        Log.info(f"{self.MODEL_NAME} thinking...")
+        Log.info(f"{self.model_name} thinking...")
 
         if self.available_classes is not None:
             Log.info("Available Classes: " + str(self.available_classes))
 
-        if self.local_model:
+        if self.inference_engine is InferenceEngine.VLLM:
             messages = [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": prompt}
                     ]
             response = self.vllm_response(messages=messages, response_format=response_format)
             output = response.choices[0].message.content
-        else:
+        elif self.inference_engine is InferenceEngine.OPEN_AI:
             response = self.chatGPT_response(
                 input=prompt,
                 system_prompt=system_prompt,
@@ -615,6 +624,12 @@ class DISARM_LLM:
                 response_format=response_format
             )
             output = response.output_text
+        elif self.inference_engine is InferenceEngine.TYPESAFE:
+            # TODO
+            pass
+        else:
+            Log.warn("Inference Engine not recognised/supported")
+            raise Exception
 
         Log.response(output)
 
@@ -746,7 +761,7 @@ class DISARM_LLM:
         else:
             system_prompt = TA_SYS_RECOG
 
-        if self.local_model:
+        if self.inference_engine is InferenceEngine.VLLM:
             response_format={
                 "type": "json_schema",
                 "json_schema": {
@@ -754,7 +769,7 @@ class DISARM_LLM:
                     "schema": ta_format
                     }
                 }
-        else:
+        elif self.inference_engine is InferenceEngine.OPEN_AI:
             response_format={
                     "format": {
                         "type": "json_schema",
@@ -762,6 +777,12 @@ class DISARM_LLM:
                         "schema": ta_format
                     }
                 }
+        elif self.inference_engine is InferenceEngine.TYPESAFE:
+            # TODO
+            pass
+        else:
+            Log.warn("Inference Engine not recognised/supported")
+            raise Exception
 
         ta_prompt = f"""
 {{
@@ -827,7 +848,7 @@ class DISARM_LLM:
             self._emit(
                 "evidence_started",
                 external_ids=ids,
-                backend="diffbot" if self.local_model else "hosted web_search",
+                backend="diffbot" if self.local_web_search else "hosted web_search",
                 max_rounds=self.max_search_rounds,
                 cached=cached_count,
             )
@@ -889,7 +910,7 @@ class DISARM_LLM:
         if self.debug_log:
             Log.prompt(f"Evidence Prompt: {evidence_prompt}")
 
-        if self.local_model:
+        if self.local_web_search:
             return self.gather_evidence_local(evidence_prompt)
         return self.gather_evidence_hosted(evidence_prompt)
 
@@ -1186,7 +1207,7 @@ class DISARM_LLM:
         else:
             system_prompt = T_SYS_RECOG
 
-        if self.local_model:
+        if self.inference_engine is InferenceEngine.VLLM:
             response_format={
                     "type": "json_schema",
                     "json_schema": {
@@ -1194,7 +1215,7 @@ class DISARM_LLM:
                         "schema": t_format
                         }
                     }
-        else:
+        elif self.inference_engine is InferenceEngine.OPEN_AI:
             response_format={
                     "format": {
                             "type": "json_schema",
@@ -1202,7 +1223,12 @@ class DISARM_LLM:
                             "schema": t_format
                         }
                     }   
-
+        elif self.inference_engine is InferenceEngine.TYPESAFE:
+            # TODO
+            pass
+        else:
+            Log.warn("Inference Engine not recognised/supported")
+            raise Exception
         # if it is a select_all setting, then swap the prompt structure to use prefix caching
         if select_all:
             t_prompt = f"""
@@ -1329,14 +1355,16 @@ class DISARM_LLM:
         # force_local_sub_techniques lets this one extra prompt per parent technique run
         # against the local vLLM server even when the parent-technique classification itself
         # ran on a (billed-per-call) hosted model - a no-op when the main model is already local
-        use_local_override = self.force_local_sub_techniques and not self.local_model
-        original_local_model = self.local_model
-        original_model_name = self.MODEL_NAME
+        use_local_override = self.force_local_sub_techniques
+        original_local_search = self.local_web_search
+        original_model_name = self.model_name
+        original_model_engine = self.inference_engine
         if use_local_override:
-            self.local_model = True
-            self.MODEL_NAME = self.local_sub_technique_model or self.MODEL_NAME
-            Log.info(f"Forcing sub-techniques of {parent_id} through the local model ({self.MODEL_NAME})")
-
+            self.local_web_search = True
+            self.model_name = self.local_sub_technique_model or self.model_name
+            self.inference_engine = self.local_sub_technique_model_inference_engine
+            Log.info(f"Forcing sub-techniques of {parent_id} through the local model ({self.model_name} [running through {self.inference_engine}])")
+        
         st_format = {
             "type": "object",
             "properties": {
@@ -1358,7 +1386,7 @@ class DISARM_LLM:
         else:
             system_prompt = ST_SYS_RECOG
 
-        if self.local_model:
+        if self.inference_engine is InferenceEngine.VLLM:
             # guided decoding enforces the "at least one" rule for local models; the hosted
             # json_schema format rejects minItems, so there it is carried by the system prompt
             # alone and by the empty-result fallback below
@@ -1370,7 +1398,7 @@ class DISARM_LLM:
                     "schema": st_format
                 }
             }
-        else:
+        elif self.inference_engine is InferenceEngine.OPEN_AI:
             response_format = {
                 "format": {
                     "type": "json_schema",
@@ -1378,6 +1406,12 @@ class DISARM_LLM:
                     "schema": st_format
                 }
             }
+        elif self.inference_engine is InferenceEngine.TYPESAFE:
+            # TODO
+            pass
+        else:
+            Log.warn("Inference Engine not recognised/supported")
+            raise Exception
 
         st_prompt = f"""
 {{
@@ -1397,8 +1431,9 @@ class DISARM_LLM:
             raise
         finally:
             if use_local_override:
-                self.local_model = original_local_model
-                self.MODEL_NAME = original_model_name
+                self.local_web_search = original_local_search
+                self.model_name = original_model_name
+                self.inference_engine = original_model_engine
 
         if not results:
             # the model was asked for at least one sub-technique but gave none - keep the parent
@@ -1543,23 +1578,26 @@ How far the government in Warsaw will go is difficult to assess. In the event of
 
 # Poland #Tusk #Rosja # Schmidt
 """
-    # llm = DISARM_LLM(
-    #     article_content=test_content,
-    #     model_name="gpt-5.6-luna",
-    #     local_model=False,
-    #     mode=Mode.INVESTIGATE,
-    #     check_sub_techniques=False,
-    #     debug_log=True
-    # )
-
     llm = DISARM_LLM(
         article_content=test_content,
-        model_name="google/gemma-4-26B-A4B-it",
-        local_model=True,
+        model_name="gpt-5.6-luna",
+        inference_engine=InferenceEngine.OPEN_AI,
+        local_web_search=False,
         mode=Mode.INVESTIGATE,
-        check_sub_techniques=False,
-        debug_log=False,
+        check_sub_techniques=True,
+        local_sub_technique_model="google/gemma-4-26B-A4B-it",
+        local_sub_technique_model_inference_engine=InferenceEngine.VLLM,
+        debug_log=True
     )
+
+    # llm = DISARM_LLM(
+    #     article_content=test_content,
+    #     model_name="google/gemma-4-26B-A4B-it",
+    #     local_web_search=True,
+    #     mode=Mode.INVESTIGATE,
+    #     check_sub_techniques=False,
+    #     debug_log=False,
+    # )
 
     _, techniques = llm.taxonomy()
 

@@ -211,7 +211,7 @@ def article_run(articles, config):
             llm = DISARM_LLM(
                 article_content=text,
                 model_name=config["model_name"],
-                local_model=config["local_model"],
+                local_web_search=config["local_model"],
                 mode=mode,
                 check_sub_techniques=config["check_sub_techniques"],
                 debug_log=False,
