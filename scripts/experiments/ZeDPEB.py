@@ -26,7 +26,7 @@ from rouge_score import rouge_scorer
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from DISARM_DATA_MASTER import DISARMDataMaster, get_mitre_external_id
-from DISARM_LLM_Interface import DISARM_LLM
+from DISARM_LLM_Interface import DISARM_LLM, InferenceEngine
 from pathlib import Path
 
 class ClfMode(Enum):
@@ -595,7 +595,7 @@ Time Taken: {round((time.time() - start_time)/60, 2)} minuites
 {'='*50}"""
     print_log(final_log)
 
-def test_clf_IEEE(model, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, checkpoint=0, skip_to_id=0, enbl_precision=True, enbl_rationale=False):
+def test_clf_IEEE(model, inference_engine, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, checkpoint=0, skip_to_id=0, enbl_precision=True, enbl_rationale=False):
     i_cache = load_cache(Path(__file__).parent.parent.parent / ".data" / "IEEE_incidents.json")
     is_fast_batch = mode == ClfMode.BATCH_FAST 
 
@@ -664,9 +664,10 @@ def test_clf_IEEE(model, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, check
             disarm_llm = DISARM_LLM(
                 article_content=article_content, 
                 model_name=model, 
+                inference_engine=inference_engine,
                 local_web_search=True,
                 mode=2,
-                check_sub_techniques=True,
+                check_sub_techniques=False, # DEBUG switch back to True
                 debug_log=False,
                 web_search=False
             )
@@ -836,9 +837,10 @@ def main():
 if __name__ == "__main__":
     # main()
     test_clf_IEEE(
-        model="google/gemma-4-26B-A4B-it",
+        model="JEV",
+        inference_engine=InferenceEngine.TYPESAFE,
         api_token=os.environ.get("DIFFBOT_TOKEN"),
-        mode= ClfMode.TAXONOMY,
+        mode= ClfMode.SELECT_ALL,
         num_tests=-1,
         enbl_precision=True,
         enbl_rationale=False

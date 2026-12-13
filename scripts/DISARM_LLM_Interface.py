@@ -7,6 +7,7 @@ from openai import OpenAI
 from openai import APITimeoutError
 from enum import Enum
 from pathlib import Path
+from typesafe_sdk import TypeSafeClient, Noul
 
 from DISARM_DATA_MASTER import get_mitre_external_id, is_sub_tech, get_parent_extended_desc, get_additional_llm_requirements
 from agent_events import Cancelled, truncate
@@ -653,6 +654,31 @@ class DISARM_LLM:
             return result_parsed
         else: raise Exception("Error: Model failed to return valid classifications")
 
+    def prompt_typesafe_DISARM_response(self, state, questions):
+        with TypeSafeClient() as client:
+
+            response = client.system_one(
+                state=state,
+                questions=questions
+            )
+
+            threshold = 0.5
+            techniques = []
+
+            for external_id, answer in response.nouls.items():
+
+                probability = answer.noul
+
+                if probability >= threshold:
+                    techniques.append(external_id)
+
+            # result = {
+            #     "Techniques": techniques
+            # }
+
+            return techniques
+
+        
     # helper method - returns true if json contains valid DISARM parent classes
     def valid_classifications(self, json_results):
 
@@ -1224,35 +1250,64 @@ class DISARM_LLM:
                         }
                     }   
         elif self.inference_engine is InferenceEngine.TYPESAFE:
-            # TODO
-            pass
+
+            questions = {}
+
+            for technique in filtered_techniques:
+
+                external_id = technique["external_id"]
+                description = technique["description"]
+
+                questions[external_id] = Noul( #TODO switch so that it uses the correct system prompt instructions and technique descriptions
+                    instructions=f""" 
+                    Does this article demonstrate the use of the described disarm technique:
+
+                    {description}
+                    """
+                )
+
+            state = {
+                "System instructions": system_prompt,
+                "Article": self.article_content
+            }
         else:
             Log.warn("Inference Engine not recognised/supported")
             raise Exception
-        # if it is a select_all setting, then swap the prompt structure to use prefix caching
-        if select_all:
-            t_prompt = f"""
+
+        if self.inference_engine is InferenceEngine.TYPESAFE:
+            # if it's structured-based outputs
+            try:
+                results = self.prompt_typesafe_DISARM_response(state, questions)
+            except APITimeoutError:
+                Log.warn("Model Failed to return result")
+                raise APITimeoutError
+        else:
+            # if it's procedural outputs (normal llm)
+                
+            # if it is a select_all setting, then swap the prompt structure to use prefix caching
+            if select_all:
+                t_prompt = f"""
 {{
 "Techniques": {json.dumps(filtered_techniques, indent=2)},
 "Article": {json.dumps(self.article_content)}
 }}
 """
-        else:
-            t_prompt = f"""
+            else:
+                t_prompt = f"""
 {{
 "Article": {json.dumps(self.article_content)},
 "Techniques": {json.dumps(filtered_techniques, indent=2)}
 }}
 """
-        try:
-            t_result_parsed = self.prompt_valid_DISARM_response(prompt=t_prompt, system_prompt=system_prompt, response_format=response_format, tools=tools)
-            t_result_list = t_result_parsed.get("Techniques", [])
-            results = []
-            for t in t_result_list:
-                results.append(t.replace('d','.',1)) #return to untokenised form
-        except APITimeoutError:
-            Log.warn("Model Failed to return result")
-            raise APITimeoutError
+            try:
+                t_result_parsed = self.prompt_valid_DISARM_response(prompt=t_prompt, system_prompt=system_prompt, response_format=response_format, tools=tools)
+                t_result_list = t_result_parsed.get("Techniques", [])
+                results = []
+                for t in t_result_list:
+                    results.append(t.replace('d','.',1)) #return to untokenised form
+            except APITimeoutError:
+                Log.warn("Model Failed to return result")
+                raise APITimeoutError
         Log.info("Identified Techniques: " + str(results))
         self._emit("techniques_identified", techniques=results, context=(self._task or {}).get("label", ""))
         return results
@@ -1578,17 +1633,17 @@ How far the government in Warsaw will go is difficult to assess. In the event of
 
 # Poland #Tusk #Rosja # Schmidt
 """
-    llm = DISARM_LLM(
-        article_content=test_content,
-        model_name="gpt-5.6-luna",
-        inference_engine=InferenceEngine.OPEN_AI,
-        local_web_search=False,
-        mode=Mode.INVESTIGATE,
-        check_sub_techniques=True,
-        local_sub_technique_model="google/gemma-4-26B-A4B-it",
-        local_sub_technique_model_inference_engine=InferenceEngine.VLLM,
-        debug_log=True
-    )
+    # llm = DISARM_LLM(
+    #     article_content=test_content,
+    #     model_name="gpt-5.6-luna",
+    #     inference_engine=InferenceEngine.OPEN_AI,
+    #     local_web_search=False,
+    #     mode=Mode.INVESTIGATE,
+    #     check_sub_techniques=True,
+    #     local_sub_technique_model="google/gemma-4-26B-A4B-it",
+    #     local_sub_technique_model_inference_engine=InferenceEngine.VLLM,
+    #     debug_log=True
+    # )
 
     # llm = DISARM_LLM(
     #     article_content=test_content,
@@ -1599,7 +1654,18 @@ How far the government in Warsaw will go is difficult to assess. In the event of
     #     debug_log=False,
     # )
 
-    _, techniques = llm.taxonomy()
+    llm = DISARM_LLM(
+        article_content=test_content,
+        model_name="JEV",
+        inference_engine=InferenceEngine.TYPESAFE,
+        web_search=False,
+        local_web_search=False,
+        mode=Mode.INVESTIGATE,
+        check_sub_techniques=False,
+        debug_log=True
+    )
+    
+    techniques = llm.select_all_clf()
 
     Log.info(str(techniques))
 

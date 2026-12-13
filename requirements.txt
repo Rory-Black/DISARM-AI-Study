@@ -10,3 +10,4 @@ flask
 suffix_trees
 bs4
 rouge_score
+typesafe-sdk
