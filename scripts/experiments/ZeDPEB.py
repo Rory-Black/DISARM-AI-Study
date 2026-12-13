@@ -34,7 +34,9 @@ class ClfMode(Enum):
     BATCH_FAST = "FastBatch"
     BATCH_FULL = "FullBatch"
     SINGLE = "Single"
-    TAXONOMY = "Taxonomy"
+    TAXONOMY_SELECT_ALL = "Taxonomy_SelectAll"
+    TAXONOMY_BATCH = "Taxonomy_Batch"
+
 
 JSON_DATA = Path(__file__).parent.parent.parent / ".data" / "DISARM.json"
 
@@ -595,7 +597,7 @@ Time Taken: {round((time.time() - start_time)/60, 2)} minuites
 {'='*50}"""
     print_log(final_log)
 
-def test_clf_IEEE(model, inference_engine, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, checkpoint=0, skip_to_id=0, enbl_precision=True, enbl_rationale=False):
+def test_clf_IEEE(model, inference_engine, api_token, mode=ClfMode.BATCH_FULL, num_tests=-1, checkpoint=0, skip_to_id=0, enbl_precision=True, enbl_rationale=False, ignore_exceptions:bool=False):
     i_cache = load_cache(Path(__file__).parent.parent.parent / ".data" / "IEEE_incidents.json")
     is_fast_batch = mode == ClfMode.BATCH_FAST 
 
@@ -667,7 +669,7 @@ def test_clf_IEEE(model, inference_engine, api_token, mode=ClfMode.BATCH_FULL, n
                 inference_engine=inference_engine,
                 local_web_search=True,
                 mode=2,
-                check_sub_techniques=False, # DEBUG switch back to True
+                check_sub_techniques=True, 
                 debug_log=False,
                 web_search=False
             )
@@ -694,8 +696,10 @@ def test_clf_IEEE(model, inference_engine, api_token, mode=ClfMode.BATCH_FULL, n
                 else:
                     # only check relevant techniques, no need to do full clf if precision is dissabled
                     identified_techniques = reduced_single_clf(article_techniques, disarm_llm)
-            elif mode == ClfMode.TAXONOMY:
-                _, identified_techniques = disarm_llm.taxonomy() # TODO - add mode for precision dissabled
+            elif mode == ClfMode.TAXONOMY_SELECT_ALL:
+                _, identified_techniques = disarm_llm.taxonomy(ClfMode.SELECT_ALL.value) # TODO - add mode for precision dissabled
+            elif mode == ClfMode.TAXONOMY_BATCH:
+                _, identified_techniques = disarm_llm.taxonomy(ClfMode.BATCH_FULL.value)
                     
             print(f"Techniques identified by model: {identified_techniques}")
             for required_technique in article_techniques:
@@ -752,6 +756,8 @@ def test_clf_IEEE(model, inference_engine, api_token, mode=ClfMode.BATCH_FULL, n
         except Exception as n_w:
             print(n_w)
             print_log(f"\nFailed at incident {file_path.name}: {type(n_w)}, {n_w}\n")
+            if not ignore_exceptions:
+                raise Exception()
             failures.append((file_path.name, n_w))
         print_log('-'*50)
         num_tests-=1
@@ -840,7 +846,7 @@ if __name__ == "__main__":
         model="JEV",
         inference_engine=InferenceEngine.TYPESAFE,
         api_token=os.environ.get("DIFFBOT_TOKEN"),
-        mode= ClfMode.SELECT_ALL,
+        mode= ClfMode.TAXONOMY_SELECT_ALL,
         num_tests=-1,
         enbl_precision=True,
         enbl_rationale=False

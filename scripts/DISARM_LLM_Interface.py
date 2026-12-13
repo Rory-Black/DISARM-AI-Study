@@ -1462,22 +1462,44 @@ class DISARM_LLM:
                 }
             }
         elif self.inference_engine is InferenceEngine.TYPESAFE:
-            # TODO
             pass
         else:
             Log.warn("Inference Engine not recognised/supported")
             raise Exception
 
-        st_prompt = f"""
+        
+        try:
+            if self.inference_engine is InferenceEngine.TYPESAFE:
+                # build the question set
+                questions = {}
+                for technique in filtered_sub_techniques:
+                    external_id = technique["external_id"]
+                    description = technique["description"]
+    
+                    questions[external_id] = Noul( #TODO switch so that it uses the correct system prompt instructions and technique descriptions
+                        instructions=f""" 
+                        Does this article demonstrate the use of the described disarm technique:
+    
+                        {description}
+                        """
+                    )
+
+                state = {
+                    "System instructions": system_prompt,
+                    "Article": {json.dumps(self.article_content)},
+                    "Technique": {json.dumps(parent_entry, indent=2)}
+                }
+                st_result_list = self.prompt_typesafe_DISARM_response(state, questions)
+            else:
+                st_prompt = f"""
 {{
 "Article": {json.dumps(self.article_content)},
 "Technique": {json.dumps(parent_entry, indent=2)},
 "SubTechniques": {json.dumps(filtered_sub_techniques, indent=2)}
 }}
 """
-        try:
-            st_result_parsed = self.prompt_valid_DISARM_response(prompt=st_prompt, system_prompt=system_prompt, response_format=response_format)
-            st_result_list = st_result_parsed.get("Techniques", [])
+                st_result_parsed = self.prompt_valid_DISARM_response(prompt=st_prompt, system_prompt=system_prompt, response_format=response_format)
+                st_result_list = st_result_parsed.get("Techniques", [])
             results = []
             for t in st_result_list:
                 results.append(t.replace('d', '.', 1))  # return to untokenised form
@@ -1544,14 +1566,21 @@ class DISARM_LLM:
     # sub-techniques are case-specific scenarios of their parent, so where a parent technique has
     # children the second stage decides which of those scenarios it was actually used as, and the
     # parent is replaced in the results by the selected sub-technique(s)
-    def taxonomy(self):
+    def taxonomy(self, first_stage_mode):
         start_time = time.time()
 
         # PARENT TECHNIQUES
         check_sub_techniques = self.chq_sb_tchnqs
         self.chq_sb_tchnqs = False  # ensure batch_clf is done without checking sub techniques
         try:
-            tactics, parent_techniques = self.batch_clf()
+            if first_stage_mode == "FullBatch":
+                tactics, parent_techniques = self.batch_clf()
+            elif first_stage_mode == "SelectAll":
+                tactics = []
+                parent_techniques = self.select_all_clf()
+            else:
+                print("Invalid first stage mode specified for taxonomy")
+                raise Exception()
         finally:
             self.chq_sb_tchnqs = check_sub_techniques
 
